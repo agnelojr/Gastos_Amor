@@ -1819,7 +1819,7 @@ function lastBox(){
   return e ? e.box : (state.boxes[0]?.id || null);
 }
 const KIND_TITLE = {gasto:["Novo gasto","Editar gasto"], ent:["Nova entrada","Editar entrada"], transf:["Nova transferência","Editar transferência"]};
-let editYM = null, editValShown = null; // month of the occurrence that was tapped (for recurring items)
+let editYM = null, editValShown = null, editDataShown = null, editDataNova = null; // month of the occurrence that was tapped (for recurring items)
 function openSheet(e, kind="gasto", ym){
   editYM = ym || `${curY}-${String(curM+1).padStart(2,"0")}`;
   editing = e || null; fKind = kind; editKind = kind==="gasto" ? "exp" : "inc";
@@ -1831,7 +1831,12 @@ function openSheet(e, kind="gasto", ym){
   $("#fData").value = e ? e.data : (curY===now.getFullYear() && curM===now.getMonth() ? todayISO() : `${curY}-${String(curM+1).padStart(2,"0")}-01`);
   const bfDef = boxFilter!=="all" ? boxFilter : null;
   if (kind==="gasto"){
-    fPay = e ? e.pag : (payFilter!=="all" ? payFilter : firstPay());
+    editDataShown = $("#fData").value; editDataNova = null;
+  if (e && e.rec && editYM && editYM > e.data.slice(0,7)){
+    const [yy,mm] = editYM.split("-").map(Number), dd = Math.min(+e.data.slice(8), new Date(yy,mm,0).getDate());
+    $("#fData").value = editDataShown = `${editYM}-${String(dd).padStart(2,"0")}`;
+  }
+  fPay = e ? e.pag : (payFilter!=="all" ? payFilter : firstPay());
     fCat = e ? e.cat : null; fParc = e ? (e.parc||1) : 1;
     fFrom = e ? (e.box||null) : (bfDef || lastBox()); fTo = null;
   } else {
@@ -2010,9 +2015,12 @@ $("#sSave").addEventListener("click", async () => {
   if (!valor) return err(fKind==="gasto" ? "Informe o valor do gasto." : "Informe o valor.");
   const data = $("#fData").value || todayISO();
   const base = { id: editing?.id || uid(), valor, desc: $("#fDesc").value.trim(), data, criado: editing?.criado || Date.now() };
+  const dataMudou = !!(editing && editing.rec && fRec && data !== editDataShown);
+  if (editing && editing.rec && fRec && !dataMudou) base.data = editing.data;
+  editDataNova = dataMudou ? data : null;
   if (fRec && Array.isArray(editing?.skip) && editing.skip.length) base.skip = editing.skip.slice();
   if (fRec && editing?.vals && Object.keys(editing.vals).length) base.vals = {...editing.vals};
-  if (fRec){ base.rec = true; const fim = $("#fFim").value; if (fim){ if (fim < data.slice(0,7)) return err("O mês final é antes do início."); base.fim = fim; } }
+  if (fRec){ base.rec = true; const fim = $("#fFim").value; if (fim){ if (fim < base.data.slice(0,7)) return err("O mês final é antes do início."); base.fim = fim; } }
   let rec, kind;
   if (fKind==="gasto"){
     if (!fCat) return err("Escolha uma categoria.");
@@ -2031,7 +2039,7 @@ $("#sSave").addEventListener("click", async () => {
   }
   // price change on a subscription, opened from a month after it started: ask from when it applies
   const pagMudou = kind==="exp" && editing && editing.rec && fRec && rec.pag !== editing.pag;
-  if (editing && editing.rec && fRec && (rec.valor !== editValShown || pagMudou)){
+  if (editing && editing.rec && fRec && (rec.valor !== editValShown || pagMudou || dataMudou)){
     pendReaj = {e: rec, kind}; abrirReaj(editing, rec.valor); return;
   }
   closeSheet();
@@ -2047,6 +2055,7 @@ function abrirReaj(old, novo){
   const partes = [];
   if (valMudou) partes.push(`valor de ${brl(deV)} para <b>${brl(novo)}</b>`);
   if (pagM) partes.push(`cartão de ${esc(PAY[old.pag]?.n||"?")} para <b>${esc(PAY[nv.pag]?.n||"?")}</b>`);
+  if (editDataNova) partes.push(`data de ${brD(editDataShown)} para <b>${brD(editDataNova)}</b>`);
   $("#maText").innerHTML = `<b>${esc(old.desc||(pendReaj?.kind==="inc"?"Entrada":"Assinatura"))}</b>: ${partes.join(" e ")}. Onde vale a mudança?`;
   $("#maOne").textContent = `Só em ${ymLabel(editYM)}`;
   $("#maFrom").textContent = `De ${ymLabel(editYM)} em diante`;
@@ -2056,18 +2065,17 @@ async function aplicarReaj(modo){
   const desdeJa = modo === "from";
   $("#modalAdj").classList.remove("on");
   const pr = pendReaj; pendReaj = null; if (!pr || !editing) return;
-  const old = editing, e = pr.e, ym = editYM, kind = pr.kind;
+  const old = editing, e = pr.e, ym = editYM, kind = pr.kind, dataNova = editDataNova;
   closeSheet();
   const put = (x) => kind ? store.put(x, kind) : store.put(x);
   try{
     if (modo === "one"){
-      if (e.pag && old.pag && e.pag !== old.pag){
-        // card changed just this month: the subscription skips it and a one-off charge takes its place
+      if ((e.pag && old.pag && e.pag !== old.pag) || dataNova){
+        // card or date changed just this month: the subscription skips it and a one-off charge takes its place
         const x = {...old, skip: [...new Set([...(old.skip||[]), ym])].sort()};
-        const dia = Math.min(+old.data.slice(8), new Date(+ym.slice(0,4), +ym.slice(5,7), 0).getDate());
-        const um = {id: uid(), valor: e.valor, desc: e.desc, data: `${ym}-${String(dia).padStart(2,"0")}`, cat: e.cat, pag: e.pag, parc: 1, criado: Date.now()};
-        if (e.box) um.box = e.box; if (e.itens) um.itens = e.itens;
-        await put(x); await put(um); toast(`Cartão alterado só em ${ymLabel(ym)}`); return;
+        const um = {...e, id: uid(), data: dataNova || editDataShown, criado: Date.now()};
+        delete um.rec; delete um.fim; delete um.skip; delete um.vals; if ("parc" in um) um.parc = 1;
+        await put(x); await put(um); toast(`Alterado só em ${ymLabel(ym)}`); return;
       }
       // only this month gets the new value (e.g. IOF); the subscription keeps its normal value
       const x = {...old, vals: {...(old.vals||{}), [ym]: e.valor}};
@@ -2075,12 +2083,14 @@ async function aplicarReaj(modo){
     }
     if (!desdeJa || ym <= old.data.slice(0,7)){
       const x = {...e}; if (x.vals){ delete x.vals[ym]; if (!Object.keys(x.vals).length) delete x.vals; }
+      // new day of the month for every month, keeping the month it started
+      if (dataNova) x.data = dataNova.slice(0,7) === ym ? `${old.data.slice(0,7)}-${dataNova.slice(8)}` : dataNova;
       await put(x); toast(desdeJa ? `Mudança de ${ymLabel(ym)} em diante` : "Corrigido em todos os meses"); return;
     }
     // keep history: the old series ends the month before; a new one starts this month
     const antigo = {...old, fim: ymPrev(ym)};
     const sk = (old.skip||[]); antigo.skip = sk.filter(x=>x<ym); if (!antigo.skip.length) delete antigo.skip;
-    const novo = {...e, id: uid(), data: `${ym}-${e.data.slice(8)}`, criado: Date.now()};
+    const novo = {...e, id: uid(), data: dataNova || `${ym}-${e.data.slice(8)}`, criado: Date.now()};
     const sk2 = (e.skip||[]).filter(x=>x>=ym); if (sk2.length) novo.skip = sk2; else delete novo.skip;
     const va = Object.fromEntries(Object.entries(old.vals||{}).filter(([k])=>k<ym)); if (Object.keys(va).length) antigo.vals = va; else delete antigo.vals;
     const vn = Object.fromEntries(Object.entries(e.vals||{}).filter(([k])=>k>ym)); if (Object.keys(vn).length) novo.vals = vn; else delete novo.vals;
